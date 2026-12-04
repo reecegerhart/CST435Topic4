@@ -1,70 +1,47 @@
-"""Numerical test: the model recovers the trigger-token classes AND its attention
-localizes on the class-marker position.
-
-Every synthetic sequence's label is decided by a single class marker placed right
-after a randomly-positioned trigger token. A model that solves the task must
-learn to *attend* to that position, so we assert both (a) held-out accuracy
-clears a floor and (b) the per-timestep attention weight peaks on (or next to)
-the marker. That is what makes the attention viz genuinely explanatory.
-"""
+"""Both models train through the SAME function and produce sane, comparable metrics."""
 from __future__ import annotations
 
 import numpy as np
 
-from api.training import predict_seq, train_attention
-from shared.data import N_CLASSES, SEQ_LEN, generate_one
+from api.training import predict_windows, train_model
+from shared.data import WINDOW
 
 
-def test_attention_recovers_classes_and_localizes_unit():
-    metrics, model_b64, loss = train_attention(
-        n_rows=800, seq_len=SEQ_LEN, seed=42,
-        lr=0.01, batch_size=32, epochs=12,
-    )
-    assert metrics["accuracy"] > 0.85
-    assert metrics["macro_f1"] > 0.85
-    assert loss[-1] < loss[0]  # training loss decreased
-    assert isinstance(model_b64, str) and len(model_b64) > 0
-
-    # Attention should peak on the marker (trigger_pos + 1) for most samples.
-    hits = 0
-    n = 40
-    for seed in range(n):
-        seq, _label, pos = generate_one(seq_len=SEQ_LEN, seed=1000 + seed)
-        result = predict_seq(model_b64, [int(t) for t in seq])
-        attn = np.asarray(result["attention"])
-        assert abs(float(attn.sum()) - 1.0) < 1e-4  # weights are a distribution
-        if int(attn.argmax()) in (pos, pos + 1):
-            hits += 1
-    assert hits / n > 0.8
+def _train(small_corpus, model_type, **kw):
+    return train_model(small_corpus["train"], small_corpus["val"], small_corpus["test"],
+                       model_type, epochs=3, hidden_dim=16, **kw)
 
 
-def test_train_and_predict_sample_endpoint(client):
-    ds = client.post(
-        "/datasets", json={"name": "gt", "n_rows": 800, "seq_len": SEQ_LEN, "seed": 42}
-    ).json()
-    resp = client.post(
-        "/train",
-        json={"dataset_id": ds["id"], "lr": 0.01, "batch_size": 32, "epochs": 12},
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["metrics"]["accuracy"] > 0.85
-    run_id = body["run_id"]
+def test_both_models_train_and_report_metrics(small_corpus):
+    for mt in ("lstm", "attention"):
+        out = _train(small_corpus, mt)
+        m = out["metrics"]
+        assert all(np.isfinite(v) for v in m.values())
+        assert m["test_mae"] > 0 and m["persistence_mae"] > 0 and m["resid_q90"] > 0
+        assert out["loss_history"][-1] < out["loss_history"][0]       # it learned something
+        assert len(out["examples"]["illustrative"]) == 3
+        assert predict_windows(out["model_b64"], [[10.0] * WINDOW])[0]["model_type"] == mt
 
-    # Predict a generated sample and get attention weights back.
-    pred = client.post(
-        "/predict_sample", json={"run_id": run_id, "seed": 3, "true_class": 1}
-    ).json()
-    assert pred["label"] in range(N_CLASSES)
-    assert 0.0 <= pred["confidence"] <= 1.0
-    assert len(pred["probs"]) == N_CLASSES
-    assert pred["true_class"] == "beta"
-    assert len(pred["attention"]) == len(pred["sequence"])
-    assert abs(sum(pred["attention"]) - 1.0) < 1e-4
-    assert len(pred["sequence_sha256"]) == 64
 
-    # The prediction was logged as metadata (hash + length only, no raw tokens).
-    logged = client._store["sequence_metadata"]
-    assert logged and logged[-1]["run_id"] == run_id
-    assert logged[-1]["length"] == len(pred["sequence"])
-    assert "sequence" not in logged[-1]  # no raw tokens persisted
+def test_same_seed_is_reproducible(small_corpus):
+    a = _train(small_corpus, "attention", seed=7)["metrics"]["test_mae"]
+    b = _train(small_corpus, "attention", seed=7)["metrics"]["test_mae"]
+    assert a == b
+
+
+def test_matched_conditions_use_identical_test_windows(small_corpus):
+    """The comparison is only fair if both models are scored on the same test windows."""
+    lstm, attn = _train(small_corpus, "lstm"), _train(small_corpus, "attention")
+    assert len(lstm["test_predictions"]) == len(attn["test_predictions"])
+    la, aa = lstm["examples"]["illustrative"], attn["examples"]["illustrative"]
+    assert [e["test_index"] for e in la] == [e["test_index"] for e in aa]
+    assert [e["target"] for e in la] == [e["target"] for e in aa]
+
+
+def test_failure_gallery_examples_are_confident_and_wrong(small_corpus):
+    out = _train(small_corpus, "attention")
+    fails = out["examples"]["failures"]
+    assert 1 <= len(fails) <= 3
+    assert all(len(f["attention"]) == WINDOW and f["attention_entropy"] >= 0 for f in fails)
+    assert [f["abs_error"] for f in fails] == sorted((f["abs_error"] for f in fails), reverse=True)
+    assert "failures" not in _train(small_corpus, "lstm")["examples"]      # LSTM has no attention
