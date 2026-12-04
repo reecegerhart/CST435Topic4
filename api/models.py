@@ -9,6 +9,11 @@ Both take a standardized window ``x [B, T]`` and return ``(prediction [B], atten
   scaled dot-product self-attention block (no ``nn.MultiheadAttention``). The
   forecast is read from the last hour's output row, so the last row of the
   attention matrix says which past hours that final position looked at.
+
+Sequence representation (Variant A, windowing): every example is a fixed window of 48
+real readings, so the served models need no padding. The attention block still accepts an
+optional padding mask (``mask=None`` leaves the forward pass unchanged) so a shorter
+history can be left-padded with ``shared.data.pad_window`` and the padded hours ignored.
 """
 from __future__ import annotations
 
@@ -25,7 +30,8 @@ class LSTMForecaster(nn.Module):
         self.lstm = nn.LSTM(input_size=1, hidden_size=hidden_dim, batch_first=True)
         self.head = nn.Linear(hidden_dim, 1)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None
+                ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         out, _ = self.lstm(x.unsqueeze(-1))              # [B, T, H]
         return self.head(out[:, -1, :]).squeeze(-1), None
 
@@ -44,9 +50,15 @@ class ScaledDotProductSelfAttention(nn.Module):
         self.w_k = nn.Linear(d_model, d_model, bias=False)
         self.w_v = nn.Linear(d_model, d_model, bias=False)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None
+                ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``mask`` is an optional ``[B, T]`` bool tensor, True where the hour is REAL and
+        False where it is padding. Padded keys get -inf before the softmax, so they receive
+        exactly zero weight and rows still sum to 1 over the real hours."""
         q, k, v = self.w_q(x), self.w_k(x), self.w_v(x)   # each [B, T, d]
         scores = q @ k.transpose(-2, -1) / math.sqrt(self.d_k)   # [B, T, T]
+        if mask is not None:
+            scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
         weights = torch.softmax(scores, dim=-1)                  # rows sum to 1
         return weights @ v, weights                              # [B, T, d], [B, T, T]
 
@@ -70,9 +82,10 @@ class AttentionForecaster(nn.Module):
         self.norm = nn.LayerNorm(hidden_dim)
         self.head = nn.Linear(hidden_dim, 1)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None
+                ) -> Tuple[torch.Tensor, torch.Tensor]:
         h = self.embed(x.unsqueeze(-1)) + self.pos[: x.shape[1]]   # [B, T, d]
-        ctx, weights = self.attn(h)
+        ctx, weights = self.attn(h, mask)
         h = self.norm(h + ctx)                                     # residual + norm
         return self.head(h[:, -1, :]).squeeze(-1), weights         # forecast from last hour
 
