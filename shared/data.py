@@ -8,6 +8,10 @@ windows the same way:
     input  : the last WINDOW (48) hourly temperatures
     target : the temperature HORIZON (24) hours after the last input hour
 
+Tokenization: there is no vocabulary. Each token is one real-valued hourly reading in
+degC. It is standardized with the train-split mean/std (``Scaler``), then embedded by a
+learned ``Linear(1, d)`` inside the model.
+
 ``make_synthetic_series`` produces a Jena-like stand-in (daily + yearly cycle plus
 noise) so the tests and local demos run without downloading anything.
 """
@@ -80,6 +84,25 @@ def make_windows(
         )
     idx = np.arange(window)[None, :] + np.arange(n)[:, None]
     return series[idx], series[window - 1 + horizon : window - 1 + horizon + n]
+
+
+def pad_window(values, window: int = WINDOW) -> Tuple[np.ndarray, np.ndarray]:
+    """Left-pad a short history to ``window`` hours; return ``(padded, mask)``.
+
+    ``mask[i]`` is True for a real reading and False for padding. The newest reading always
+    stays in the LAST slot (the forecast is read from the last position). Padding repeats the
+    oldest real value so a model that ignores the mask still sees plausible numbers; the
+    attention block uses the mask to give padded hours zero weight.
+    """
+    v = np.asarray(values, dtype=np.float32)
+    if v.ndim != 1 or len(v) == 0:
+        raise ValueError("values must be a non-empty 1-D sequence")
+    if len(v) > window:
+        raise ValueError(f"history has {len(v)} readings, more than the window of {window}")
+    n_pad = window - len(v)
+    padded = np.concatenate([np.full(n_pad, v[0], dtype=np.float32), v])
+    mask = np.concatenate([np.zeros(n_pad, dtype=bool), np.ones(len(v), dtype=bool)])
+    return padded, mask
 
 
 def make_synthetic_series(n_hours: int = 6000, seed: int = 0) -> np.ndarray:
