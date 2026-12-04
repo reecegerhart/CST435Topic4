@@ -8,6 +8,12 @@ st.secrets: API_URL, SUPABASE_URL, SUPABASE_ANON_KEY  (see .streamlit/secrets.to
 """
 from __future__ import annotations
 
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, so `shared` imports on Streamlit Cloud
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -17,6 +23,8 @@ import pandas as pd
 import requests
 import streamlit as st
 from supabase import create_client
+
+from shared.derivation import saturation_demo, worked_example
 
 WINDOW, HORIZON = 48, 24
 API_URL = st.secrets["API_URL"].rstrip("/")
@@ -34,19 +42,70 @@ def sb():
     return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_ANON_KEY"])
 
 
+def wake_api(max_wait: int = 90) -> bool:
+    """Render's free tier sleeps after ~15 min idle and takes up to a minute to wake.
+
+    Poll /healthz with a visible status box instead of letting the first click time out.
+    Returns True once the API answers; the result is remembered for the session.
+    """
+    if st.session_state.get("api_awake"):
+        return True
+    deadline = time.time() + max_wait
+    with st.status("Waking the forecast API (free-tier cold start, up to a minute)...", expanded=True) as status:
+        while time.time() < deadline:
+            try:
+                r = requests.get(f"{API_URL}/healthz", timeout=10)
+                if r.ok:
+                    st.session_state["api_awake"] = True
+                    status.update(label="API is awake.", state="complete", expanded=False)
+                    return True
+            except requests.RequestException:
+                pass
+            st.write("Still starting up...")
+            time.sleep(5)
+        status.update(label="The API did not wake in time.", state="error")
+    return False
+
+
 def api_post(path: str, payload: dict):
-    r = requests.post(f"{API_URL}{path}", json=payload, timeout=120)
+    """POST to the API. Waits out a cold start and turns every failure into a plain message."""
+    if not wake_api():
+        st.error("The forecast service is still starting. Wait a moment and press the button again. "
+                 "Your input is kept, and the Recent Predictions and Baseline tabs still work.")
+        return None
+    try:
+        r = requests.post(f"{API_URL}{path}", json=payload, timeout=120)
+    except requests.RequestException as exc:
+        st.session_state["api_awake"] = False
+        st.error(f"Could not reach the forecast service ({type(exc).__name__}). Try again in a moment.")
+        return None
     if r.status_code == 422:
         st.error("The API rejected that input: " + str(r.json().get("detail"))[:300])
         return None
-    r.raise_for_status()
+    if r.status_code == 404:
+        st.error("That model run no longer exists. Pick another run.")
+        return None
+    if not r.ok:
+        st.error(f"The forecast service returned an error ({r.status_code}). Try again shortly.")
+        return None
     return r.json()
 
 
 @st.cache_data(ttl=30)
 def load_runs() -> pd.DataFrame:
-    rows = sb().table("runs").select("*").order("created_at", desc=True).limit(50).execute().data
+    try:
+        rows = sb().table("runs").select("*").order("created_at", desc=True).limit(50).execute().data
+    except Exception:  # noqa: BLE001  (database unreachable: show empty-state messages, not a stack trace)
+        rows = []
     return pd.DataFrame(rows)
+
+
+def read_doc(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return f"_{path} not found (the Streamlit app's working directory must be the repo root)._"
 
 
 def latest_run(runs: pd.DataFrame, model_type: str):
@@ -92,7 +151,8 @@ def window_plot(window, target=None, preds: dict | None = None, title: str = "")
     return fig
 
 
-tabs = st.tabs(["Concepts", "Try It", "Baseline vs. Attention", "Recent Predictions", "Failure Gallery", "Model Card"])
+tabs = st.tabs(["Concepts", "Try It", "Baseline vs. Attention", "Recent Predictions", "Failure Gallery",
+                "Model Card", "Ethics & Risk"])
 
 # ---------------------------------------------------------------------------
 # Concepts
@@ -109,12 +169,50 @@ with tabs[0]:
     st.markdown("**2. Compatibility scores.** Hour $i$ asks a question ($q_i$); hour $j$ advertises what it holds ($k_j$). "
                 "Their dot product measures how well they match:")
     st.latex(r"S_{ij} = \frac{q_i \cdot k_j}{\sqrt{d_k}}")
-    st.markdown("The $\\sqrt{d_k}$ keeps the scores from growing with dimension. Without it the softmax saturates and its gradients vanish.")
+    st.markdown("The $\\sqrt{d_k}$ divisor is justified numerically in the next section: without it the scores grow like "
+                "$\\sqrt{d_k}$, the softmax saturates and its gradients vanish.")
     st.markdown("**3. Softmax over each row** turns scores into weights that sum to one:")
     st.latex(r"A_{ij} = \frac{e^{S_{ij}}}{\sum_{k} e^{S_{ik}}}")
     st.markdown("**4. Weighted sum of values**, and the whole block in one line:")
     st.latex(r"\mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}}\right)V")
     st.markdown("The forecast is read from the **last hour's output row**, so row 48 of $A$ shows which past hours drove it.")
+    st.subheader("Worked numerical example (3 hours, d_k = 2)")
+    ex = worked_example()
+    st.markdown("Take $X = Q = K$ (identity projections, so every number can be checked by hand) and a value matrix $V$:")
+    c1, c2, c3 = st.columns(3)
+    c1.markdown("**Q = K**"); c1.table(pd.DataFrame(ex["Q"], columns=["f1", "f2"]))
+    c2.markdown("**V**"); c2.table(pd.DataFrame(ex["V"], columns=["v1", "v2"]))
+    c3.markdown("**QKᵀ (raw scores)**"); c3.table(pd.DataFrame(ex["raw"]).round(3))
+    c1, c2, c3 = st.columns(3)
+    c1.markdown("**÷ √2 (scaled)**"); c1.table(pd.DataFrame(ex["scaled"]).round(4))
+    c2.markdown("**softmax per row (A)**"); c2.table(pd.DataFrame(ex["weights"]).round(4))
+    c3.markdown("**A · V (output)**"); c3.table(pd.DataFrame(ex["output"], columns=["o1", "o2"]).round(4))
+    st.markdown(
+        "Row 1 by hand: scaled scores are $(0.7071,\\ 0,\\ 0.7071)$. Exponentials are $(2.028,\\ 1,\\ 2.028)$, "
+        "which sum to $5.056$, so the weights are $(0.4011,\\ 0.1978,\\ 0.4011)$. The output is "
+        "$0.4011\\cdot(1,2) + 0.1978\\cdot(3,4) + 0.4011\\cdot(5,6) = (3.000,\\ 4.000)$. Hours 1 and 3 share the "
+        "weight because they match query 1 equally well."
+    )
+
+    st.subheader("Why divide by √d_k? The softmax saturation experiment")
+    st.markdown(
+        "If the entries of $q$ and $k$ have unit variance, $q\\cdot k$ is a sum of $d_k$ unit-variance terms, so its "
+        "standard deviation is $\\sqrt{d_k}$. Big scores push the softmax to a one-hot row, and a one-hot softmax has a "
+        "Jacobian $\\mathrm{diag}(p) - pp^{\\top}$ close to zero, so almost no gradient reaches $W_Q$ and $W_K$. "
+        "Dividing by $\\sqrt{d_k}$ restores unit variance at any width. Measured over 48 keys (our window length), "
+        "300 random queries:"
+    )
+    rows = []
+    for d in (4, 32, 128, 512):
+        r = saturation_demo(d)
+        rows.append({"d_k": d,
+                     "score std, raw": r["score_std_unscaled"], "score std, scaled": r["score_std_scaled"],
+                     "largest weight, raw": r["max_weight_unscaled"], "largest weight, scaled": r["max_weight_scaled"],
+                     "gradient size, raw": r["jac_norm_unscaled"], "gradient size, scaled": r["jac_norm_scaled"]})
+    st.table(pd.DataFrame(rows).set_index("d_k").round(3))
+    st.caption("Largest weight near 1.0 means the row is one-hot (saturated). Gradient size is the Frobenius norm of the "
+               "softmax Jacobian: it collapses without scaling and stays flat with it. Our model uses d_k = 32.")
+
     st.subheader("Recurrent step vs. attention step")
     st.table(
         pd.DataFrame(
@@ -221,6 +319,23 @@ with tabs[2]:
                         f"Attention {a_ex['prediction']:.1f} (err {a_ex['abs_error']:.1f}). "
                         f"Attention peaked {a_ex['attention_peak_hours_ago']} h back.")
             col.pyplot(attention_bar(a_ex["attention"], "Attention (last row)"))
+        peaks = [e["attention_peak_hours_ago"] for e in attn["examples"]["illustrative"]]
+        st.markdown(
+            f"**How to read these.** The bars are row 48 of the attention matrix: the weights the *last* hour used to read the "
+            f"other 47. In these three inputs the largest weight sits {peaks[0]}, {peaks[1]} and {peaks[2]} hours back. "
+            "Weight near 24 h or 48 h back means the model is reusing the same time of day, which suits a daily temperature cycle; "
+            "weight near 0 h back means it is extrapolating from the latest reading. This is possible because every hour is one "
+            "matrix multiply away from every other hour (no 47-step recurrent path), and because the softmax forces each row to "
+            "sum to 1, so a bar is a *share* of the model's attention, not a measure of temperature or of confidence. "
+            "The weights also depend on the sinusoidal position code: without it the block could not tell hour 3 from hour 40."
+        )
+        st.markdown(
+            "**Structural reading of the table.** The LSTM must pass information through 48 gated updates, so its parameter count is "
+            "dominated by the four gate matrices and its training cannot be parallelised across time. The attention block "
+            "uses three projections and one T×T score matrix: it trains in parallel but costs O(T²) memory per window, and it "
+            "returns an inspectable matrix that the LSTM cannot. Compare both rows with the persistence row: because the horizon "
+            "is exactly one daily cycle, \"tomorrow = now\" is a strong reference."
+        )
 
 # ---------------------------------------------------------------------------
 # Recent Predictions
@@ -228,6 +343,7 @@ with tabs[2]:
 with tabs[3]:
     st.header("Recent predictions")
     st.caption("Read directly from Supabase with the anon key. Only a hash of each input is stored, never the raw readings.")
+    runs_df = load_runs()
     try:
         rows = (sb().table("predictions").select("*").order("created_at", desc=True).limit(100).execute().data)
     except Exception as exc:  # noqa: BLE001
@@ -243,7 +359,17 @@ with tabs[3]:
         if not with_attn.empty:
             pick = st.selectbox("Drill down: prediction id", with_attn["id"].tolist())
             row = with_attn[with_attn["id"] == pick].iloc[0]
-            st.pyplot(heatmap([row["attention_vector_json"]], f"Attention for prediction {pick} ({row['predicted_value']:.1f} °C)"))
+            run_row = runs_df[runs_df["id"] == row["served_by_run_id"]] if not runs_df.empty else runs_df
+            who = f"run {int(row['served_by_run_id'])}" + (f" ({run_row.iloc[0]['model_type']})" if not run_row.empty else "")
+            st.markdown(f"**Prediction {pick}** · {row['predicted_value']:.1f} °C · served by {who} · "
+                        f"input hash `{row['input_hash'][:16]}…` · {row['created_at']}")
+            d1, d2 = st.columns(2)
+            vec = row["attention_vector_json"]
+            d1.pyplot(heatmap([vec], f"Attention heatmap, prediction {pick}"))
+            d2.pyplot(attention_bar(vec))
+            peak = int(WINDOW - 1 - int(np.argmax(vec)))
+            st.caption(f"Most attended hour: {peak} h before the forecast was made (weight {max(vec):.2f}). "
+                       "Stored attention is the last row of the 48×48 matrix; rows sum to 1.")
 
 # ---------------------------------------------------------------------------
 # Failure Gallery
@@ -280,8 +406,12 @@ with tabs[4]:
 # Model Card
 # ---------------------------------------------------------------------------
 with tabs[5]:
-    try:
-        with open("MODEL_CARD.md", "r", encoding="utf-8") as fh:
-            st.markdown(fh.read())
-    except FileNotFoundError:
-        st.warning("MODEL_CARD.md not found (the Streamlit app's working directory must be the repo root).")
+    st.markdown(read_doc("MODEL_CARD.md"))
+    with st.expander("Dataset card"):
+        st.markdown(read_doc("DATASET_CARD.md"))
+
+# ---------------------------------------------------------------------------
+# Ethics & Risk
+# ---------------------------------------------------------------------------
+with tabs[6]:
+    st.markdown(read_doc("docs/ETHICS.md"))
